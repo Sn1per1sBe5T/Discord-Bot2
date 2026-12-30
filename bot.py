@@ -2395,9 +2395,28 @@ if __name__ == "__main__":
     except discord.HTTPException as e:
         if e.status != 429:
             raise
-        # Discord(Cloudflare)가 이 서버 IP 를 잠시 막은 상태예요. 바로 종료하면 Render 가 곧바로
-        # 다시 켜서 차단이 길어지므로, 한참 기다렸다가 종료해요. (웹 서버는 그동안 계속 응답해요)
-        wait = random.randint(900, 1500)
-        print(f"Discord 429 (요청 과다): {wait // 60}분 기다린 뒤 다시 시작해요.", flush=True)
+
+        response = getattr(e, "response", None)
+        headers = getattr(response, "headers", {}) or {}
+        body = getattr(e, "text", "") or ""
+        retry_after = headers.get("Retry-After")
+
+        if retry_after is None:
+            try:
+                retry_after = json.loads(body).get("retry_after")
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                retry_after = None
+
+        try:
+            wait = max(60.0, float(retry_after)) + 5.0
+        except (TypeError, ValueError):
+            wait = 3600.0
+
+        print(
+            f"Discord 429 endpoint={getattr(response, 'url', 'unknown')} "
+            f"retry_after={retry_after!r} error={str(e)[:500]!r}; "
+            f"waiting {wait:.0f}s",
+            flush=True,
+        )
         time.sleep(wait)
         raise SystemExit(1)
