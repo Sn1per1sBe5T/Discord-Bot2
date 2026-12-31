@@ -1,7 +1,7 @@
 """픽시 자전거: 부품 목록, 보유/장착/거래 규칙, 속도 계산, 이미지 합성.
 
-부품 사진은 저장소에 넣지 않고, 봇이 실행 중에 쇼핑몰 주소에서 받아 배경을 지운 뒤
-임시 폴더에 캐시해요. 받지 못하면(또는 사진이 없는 부품은) 직접 그린 그림을 써요.
+부품 사진은 봇이 실행 중에 쇼핑몰 주소에서 받아 배경을 지운 뒤 임시 폴더에 캐시해요
+(직접 받은 사진은 assets/ 에 넣고 읽어요). 받지 못하면(또는 사진이 없는 부품은) 직접 그린 그림을 써요.
 """
 import io
 import math
@@ -41,8 +41,10 @@ PARTS = {
     "f_tsunami": dict(kind="frame", name="쓰나미", price=490_000, kg=2.3, cda=-0.004, color=(52, 58, 70),
                       url=_R + "SNM100-Elite-Pure-Black-1.jpg",
                       pts=dict(r=(40, 563), f=(762, 640), bb=(327, 630), s=(270, 228), h=(655, 170))),
-    "f_wiawis": dict(kind="frame", name="위아위스 TXT", price=2_300_000, kg=1.8, cda=-0.008, color=(20, 60, 160),
-                     url=None, label="WIAWIS TXT"),
+    "f_wiawis": dict(kind="frame", name="위아위스 TXT SD", price=2_300_000, kg=1.8, cda=-0.008, color=(25, 25, 28),
+                     file="assets/wiawis_txt_sd.png",
+                     pts=dict(r=(102, 400), f=(702, 444), bb=(352, 428), s=(220, 58), h=(617, 115)),
+                     has_post=True),
     "f_engine11": dict(kind="frame", name="엔진 11 IRD", price=1_300_000, kg=2.0, cda=-0.006, color=(25, 25, 28),
                        url=_P + "files/DSC08307.jpg",
                        pts=dict(r=(62, 395), f=(690, 449), bb=(315, 447), s=(265, 133), h=(568, 88)),
@@ -329,7 +331,7 @@ def _cut_saddle(im: Image.Image) -> Image.Image:
 def _cutout(key: str, part: dict):
     """부품 사진을 받아 누끼를 딴 결과. 실패하면 None (그림으로 대신해요)."""
     url = part.get("url")
-    if not url:
+    if not url and not part.get("file"):
         return None
     with _lock:
         if key in _mem:
@@ -339,7 +341,11 @@ def _cutout(key: str, part: dict):
             if os.path.exists(path):
                 out = Image.open(path).convert("RGBA")
             else:
-                im = _download(url)
+                if part.get("file"):  # 직접 받은 사진은 저장소 파일에서 읽어요
+                    base = os.path.dirname(os.path.abspath(__file__))
+                    im = Image.open(os.path.join(base, part["file"])).convert("RGBA")
+                else:
+                    im = _download(url)
                 if part.get("pts"):  # 프레임: 폭 800 기준 좌표를 쓰므로 먼저 크기를 맞춰요
                     im = im.resize((800, round(im.height * 800 / im.width)), Image.LANCZOS)
                 else:
@@ -493,7 +499,6 @@ def _draw_frame(layer, part):
     for a, b, wd in ((REAR, BB, 13), (REAR, s, 11), (BB, s, 19), (s, ht, 18), (BB, hb, 30), (ht, hb, 28)):
         _tube(d, a, b, col, wd)
     _draw_fork(d, hb, col)
-    _tube(d, ht, (ht[0] - 8, ht[1] - 28), (60, 60, 64, 255), 12)
     if part.get("label"):
         f = _font(24)
         txt = Image.new("RGBA", (260, 36), (0, 0, 0, 0))
@@ -502,7 +507,7 @@ def _draw_frame(layer, part):
         txt = txt.rotate(ang, expand=True, resample=Image.BICUBIC)
         mid = ((BB[0] + hb[0]) / 2, (BB[1] + hb[1]) / 2)
         layer.alpha_composite(txt, (int(mid[0] - txt.width / 2), int(mid[1] - txt.height / 2)))
-    return {"s": s, "h": (ht[0] - 7, ht[1] - 24), "bb": BB}
+    return {"s": s, "h": ht, "bb": BB}
 
 
 def _frame_layer(pid):
@@ -521,7 +526,7 @@ def _frame_layer(pid):
     if "hb" in pts:  # 포크가 없는 사진은 포크를 그려 넣어요
         _draw_fork(ImageDraw.Draw(layer), _apply(t, pts["hb"]), part["color"] + (255,))
     # 스템이 붙는 자리(h) 위로 사진 속 기존 스템/스티어러가 삐져나오면 깨진 픽셀처럼 보여요.
-    # 헤드튜브 축을 따라 그 위쪽만 잘라내고, 스티어러를 새로 그어 자릿수를 깨끗이 해요
+    # 헤드튜브 축을 따라 그 위쪽만 잘라내고, 스티어러는 그리지 않아요
     h = out["h"]
     if "hb" in pts:
         below = _apply(t, pts["hb"])
@@ -544,7 +549,7 @@ def _frame_layer(pid):
          stem_pt(500, 80), stem_pt(500, -80), stem_pt(45, -80), stem_pt(15, -35)], fill=255)
     corridor = corridor.filter(ImageFilter.GaussianBlur(1.2))
     layer.putalpha(ImageChops.subtract(layer.getchannel("A"), corridor))
-    _tube(ImageDraw.Draw(layer), stem_pt(-16, 0), stem_pt(5, 0), (60, 60, 64, 255), 15)
+    out["h"] = stem_pt(-10, 0)  # 스템을 잘라낸 헤드튜브 바로 위에 붙여요
     return layer, out
 
 
@@ -574,12 +579,10 @@ def render(config: dict) -> bytes:
         canvas.alpha_composite(layer)
         d = ImageDraw.Draw(canvas)
         bb = pts["bb"]
-        dark = (35, 35, 38, 255)
-        # 코그·체인링·체인과 브레이크는 그리지 않아요
+        # 코그·체인링·체인과 브레이크, 페달은 그리지 않아요
         if not part.get("has_crank"):
             end = (bb[0] + 58, bb[1] + 84)
             _tube(d, bb, end, (50, 52, 58, 255), 15)
-            _tube(d, (end[0] - 16, end[1]), (end[0] + 30, end[1]), dark, 11)
         d.ellipse([bb[0] - 11, bb[1] - 11, bb[0] + 11, bb[1] + 11], fill=(170, 174, 182, 255))
         # 안장
         s = pts["s"]
