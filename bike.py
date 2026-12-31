@@ -252,7 +252,7 @@ def speed_report(config: dict, watts=250, rider_kg=70.0, chainring=49, cog=16, m
 
 
 # ---------- 사진 받기 / 배경 지우기 ----------
-CACHE_DIR = os.path.join(tempfile.gettempdir(), "hyunko_bike_v1")
+CACHE_DIR = os.path.join(tempfile.gettempdir(), "hyunko_bike_v2")  # 누끼 방식을 바꾸면 버전을 올려 다시 받아요
 _mem: dict = {}
 _lock = threading.RLock()
 
@@ -364,7 +364,8 @@ def _cutout(key: str, part: dict):
                 elif part["kind"] == "saddle":
                     out = _cut_saddle(im)
                 else:
-                    out = remove_white(im)
+                    # 프레임의 흰 로고 글자는 수백~천 px라, 배경 덩어리만 지우도록 기준을 높여요
+                    out = remove_white(im, min_area=2000 if part.get("pts") else 120)
                 if part.get("erase"):
                     a = out.getchannel("A")
                     d = ImageDraw.Draw(a)
@@ -573,14 +574,8 @@ def render(config: dict) -> bytes:
         canvas.alpha_composite(layer)
         d = ImageDraw.Draw(canvas)
         bb = pts["bb"]
-        steel, dark = (120, 124, 132, 255), (35, 35, 38, 255)
-        # 구동계 (브레이크와 체인은 없어요)
-        ring, cog = 56, 20
-        d.ellipse([REAR[0] - cog, REAR[1] - cog, REAR[0] + cog, REAR[1] + cog], outline=steel, width=6)
-        d.ellipse([bb[0] - ring, bb[1] - ring, bb[0] + ring, bb[1] + ring], outline=dark, width=10)
-        for i in range(5):
-            an = math.tau * i / 5
-            _tube(d, bb, (bb[0] + math.cos(an) * (ring - 6), bb[1] + math.sin(an) * (ring - 6)), dark, 8)
+        dark = (35, 35, 38, 255)
+        # 코그·체인링·체인과 브레이크는 그리지 않아요
         if not part.get("has_crank"):
             end = (bb[0] + 58, bb[1] + 84)
             _tube(d, bb, end, (50, 52, 58, 255), 15)
