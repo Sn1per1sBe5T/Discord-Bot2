@@ -91,7 +91,11 @@ PARTS = {
     "b_riser": dict(kind="bar", name="라이저바", price=80_000, kg=0.45, cda_base=0.400,
                     url=_R + "nitto_b802aa_black_1.jpg", anchor=(0.50, 0.85), w=190),
 }
-SADDLE_URL = _R + "brooks_swift_black.jpg"
+# 안장은 프레임과 함께 붙는 올블랙 측면(평면) 사진. 코가 오른쪽(앞쪽)을 향하고 있어요.
+SADDLE_URL = ("https://www.brooksengland.com/cdn/shop/files/"
+              "87cd1b21f1e7f133730e8034dd6e7eea41acf1fe_C201000A06300_C170000066300_"
+              "Brooks_England_4_c17_black_cambium_saddle_side.jpg")
+SADDLE_KEY = "saddle_c17"  # 캐시 이름. 사진을 바꾸면 캐시를 새로 받도록 이름을 바꿔요
 
 
 def parts_of(kind):
@@ -290,6 +294,38 @@ def remove_white(im: Image.Image, min_area=120) -> Image.Image:
     return out
 
 
+def _cut_saddle(im: Image.Image) -> Image.Image:
+    """올블랙 안장 사진 누끼: 흰 배경과 사진 속 그림자는 밝기로 보고, 본체에서 떨어진 그림자는 버려요."""
+    lum = im.convert("L")
+    alpha = lum.point(lambda v: 0 if v >= 190 else 255 if v <= 100 else (190 - v) * 255 // 90)
+    w, h = alpha.size
+    mask = bytearray(alpha.point(lambda v: 1 if v > 200 else 0).tobytes())
+    best = []
+    for start in range(w * h):
+        if mask[start] != 1:
+            continue
+        mask[start] = 2
+        stack, comp = [start], []
+        while stack:
+            i = stack.pop()
+            comp.append(i)
+            x, y = i % w, i // w
+            for j, ok in ((i - 1, x > 0), (i + 1, x < w - 1), (i - w, y > 0), (i + w, y < h - 1)):
+                if ok and mask[j] == 1:
+                    mask[j] = 2
+                    stack.append(j)
+        if len(comp) > len(best):
+            best = comp
+    core = bytearray(w * h)
+    for i in best:
+        core[i] = 255
+    # 본체(어두운 덩어리)를 조금 넓힌 범위만 남겨요. 멀리 떨어진 그림자 흔적이 잘려요
+    keep = Image.frombytes("L", (w, h), bytes(core)).filter(ImageFilter.MaxFilter(9))
+    out = im.copy()
+    out.putalpha(ImageChops.multiply(alpha, keep))
+    return out
+
+
 def _cutout(key: str, part: dict):
     """부품 사진을 받아 누끼를 딴 결과. 실패하면 None (그림으로 대신해요)."""
     url = part.get("url")
@@ -325,6 +361,8 @@ def _cutout(key: str, part: dict):
                     out.putalpha(ImageChops.subtract(m, wall))
                 elif part["kind"] == "wheel":
                     out = _cut_wheel(im)
+                elif part["kind"] == "saddle":
+                    out = _cut_saddle(im)
                 else:
                     out = remove_white(im)
                 if part.get("erase"):
@@ -363,7 +401,7 @@ def prefetch() -> None:
     """봇이 켜질 때 사진을 미리 받아 둬요."""
     for key, part in PARTS.items():
         _cutout(key, part)
-    _cutout("saddle", {"kind": "saddle", "url": SADDLE_URL})
+    _cutout(SADDLE_KEY, {"kind": "saddle", "url": SADDLE_URL})
 
 
 # ---------- 합성 ----------
@@ -481,10 +519,31 @@ def _frame_layer(pid):
     out = {k: _apply(t, pts[k]) for k in ("s", "h", "bb")}
     if "hb" in pts:  # 포크가 없는 사진은 포크를 그려 넣어요
         _draw_fork(ImageDraw.Draw(layer), _apply(t, pts["hb"]), part["color"] + (255,))
-        d = ImageDraw.Draw(layer)
-        h = out["h"]
-        _tube(d, (h[0] + 6, h[1] + 8), (h[0], h[1] - 14), (60, 60, 64, 255), 12)
-        out["h"] = (h[0], h[1] - 12)
+    # 스템이 붙는 자리(h) 위로 사진 속 기존 스템/스티어러가 삐져나오면 깨진 픽셀처럼 보여요.
+    # 헤드튜브 축을 따라 그 위쪽만 잘라내고, 스티어러를 새로 그어 자릿수를 깨끗이 해요
+    h = out["h"]
+    if "hb" in pts:
+        below = _apply(t, pts["hb"])
+    elif "f" in pts:
+        below = _apply(t, pts["f"])
+    else:  # 둘 다 없는 사진이면 헤드 각도를 대략 아래쪽으로 잡아요
+        below = (h[0] + 25, h[1] + 100)
+    dx, dy = h[0] - below[0], h[1] - below[1]
+    n = math.hypot(dx, dy) or 1
+    ux, uy = dx / n, dy / n          # 헤드튜브 축(스템 쪽 방향)
+    vx, vy = -uy, ux                 # 축에 수직인 방향
+
+    def stem_pt(along, side):
+        return (h[0] + ux * along + vx * side, h[1] + uy * along + vy * side)
+
+    # h 아래쪽은 헤드튜브가 있어서 좁게, 위쪽(긴 스티어러·스템 잔여물)은 길고 넓게 잡아요
+    corridor = Image.new("L", layer.size, 0)
+    ImageDraw.Draw(corridor).polygon(
+        [stem_pt(-10, -15), stem_pt(-10, 15), stem_pt(15, 35), stem_pt(45, 80),
+         stem_pt(500, 80), stem_pt(500, -80), stem_pt(45, -80), stem_pt(15, -35)], fill=255)
+    corridor = corridor.filter(ImageFilter.GaussianBlur(1.2))
+    layer.putalpha(ImageChops.subtract(layer.getchannel("A"), corridor))
+    _tube(ImageDraw.Draw(layer), stem_pt(-16, 0), stem_pt(5, 0), (60, 60, 64, 255), 15)
     return layer, out
 
 
@@ -515,10 +574,8 @@ def render(config: dict) -> bytes:
         d = ImageDraw.Draw(canvas)
         bb = pts["bb"]
         steel, dark = (120, 124, 132, 255), (35, 35, 38, 255)
-        # 구동계 (브레이크는 없어요)
+        # 구동계 (브레이크와 체인은 없어요)
         ring, cog = 56, 20
-        d.line([(REAR[0], REAR[1] - cog), (bb[0], bb[1] - ring)], fill=steel, width=5)
-        d.line([(REAR[0], REAR[1] + cog), (bb[0], bb[1] + ring)], fill=steel, width=5)
         d.ellipse([REAR[0] - cog, REAR[1] - cog, REAR[0] + cog, REAR[1] + cog], outline=steel, width=6)
         d.ellipse([bb[0] - ring, bb[1] - ring, bb[0] + ring, bb[1] + ring], outline=dark, width=10)
         for i in range(5):
@@ -537,11 +594,11 @@ def render(config: dict) -> bytes:
             n = math.hypot(dx, dy) or 1
             top = (s[0] + dx / n * 52, s[1] + dy / n * 52)
             _tube(d, s, top, (30, 30, 33, 255), 13)
-        saddle = _cutout("saddle", {"kind": "saddle", "url": SADDLE_URL})
+        saddle = _cutout(SADDLE_KEY, {"kind": "saddle", "url": SADDLE_URL})
         if saddle is not None:
             sw = 150
             sd = saddle.resize((sw, round(saddle.height * sw / saddle.width)), Image.LANCZOS)
-            sd = sd.rotate(12, expand=True, resample=Image.BICUBIC)  # 사진의 기울기를 수평에 가깝게
+            sd = sd.rotate(3, expand=True, resample=Image.BICUBIC)  # 측면 사진이라 살짝만 수평에 맞춰요
             canvas.alpha_composite(sd, (int(top[0] - sd.width * 0.45), int(top[1] - sd.height * 0.62)))
         else:
             d.polygon([(top[0] - 60, top[1] - 16), (top[0] + 70, top[1] - 14), (top[0] + 68, top[1] - 6),
