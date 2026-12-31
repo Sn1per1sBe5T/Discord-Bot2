@@ -24,15 +24,15 @@ def _won(n) -> str:
     return f"{int(n):,}원"
 
 
-async def _image(config: dict):
+async def _image(config: dict, frame_color=None):
     """부품이 하나라도 있으면 (파일, True)."""
     if not config:
         return None
-    png = await asyncio.to_thread(bike.render, dict(config))
+    png = await asyncio.to_thread(bike.render, dict(config), frame_color)
     return discord.File(io.BytesIO(png), filename="bike.png")
 
 
-def _build_lines(g, config: dict, p=None) -> str:
+def _build_lines(g, config: dict, p=None, frame_color=None) -> str:
     lines = []
     owned = [i["part"] for i in bike.garage(p)["items"]] if p is not None else []
     for slot in bike.SLOTS:
@@ -41,7 +41,13 @@ def _build_lines(g, config: dict, p=None) -> str:
             lines.append(f"**{bike.SLOT_NAMES[slot]}**: 없음")
             continue
         mark = "" if p is None or pid in owned else " (미보유)"
-        lines.append(f"**{bike.SLOT_NAMES[slot]}**: {bike.PARTS[pid]['name']} · {_won(bike.price_of(g, pid))}{mark}")
+        extra = ""
+        if slot == "frame" and (frame_color is not None
+                                or (p is not None and bike.equipped_parts(p).get("frame") == pid)):
+            cid = frame_color if frame_color is not None else bike.equipped_frame_color_id(p)
+            if cid and cid != "original":
+                extra = f" · {bike.color_name(pid, cid)}"
+        lines.append(f"**{bike.SLOT_NAMES[slot]}**: {bike.PARTS[pid]['name']}{extra} · {_won(bike.price_of(g, pid))}{mark}")
     return "\n".join(lines)
 
 
@@ -105,6 +111,7 @@ class Workshop(ImageView):
         super().__init__(interaction.user.id)
         _, _, p = _load(interaction.guild_id, interaction.user.id)
         self.config = bike.equipped_parts(p)
+        self.frame_color = bike.equipped_frame_color_id(p)
 
     async def compose(self, interaction, note):
         _, g, p = _load(interaction.guild_id, interaction.user.id)
@@ -122,11 +129,11 @@ class Workshop(ImageView):
         speed.callback = self.speed
         self.add_item(speed)
         total = sum(bike.price_of(g, pid) for pid in self.config.values())
-        desc = _build_lines(g, self.config, p) + f"\n\n구성 시세 합계 **{_won(total)}** · 보유 현금 {_won(p['cash'])}"
+        desc = _build_lines(g, self.config, p, self.frame_color) + f"\n\n구성 시세 합계 **{_won(total)}** · 보유 현금 {_won(p['cash'])}"
         if note:
             desc += f"\n\n{note}"
         embed = discord.Embed(title="🚲 픽시 커스텀", description=desc, color=COLOR)
-        file = await _image(self.config)
+        file = await _image(self.config, self.frame_color)
         if file:
             embed.set_image(url="attachment://bike.png")
         embed.set_footer(text="아래에서 부품을 골라 보세요. 구매는 /프레임매입 /휠매입 /핸들바매입")
@@ -134,11 +141,15 @@ class Workshop(ImageView):
 
     async def picked(self, interaction, slot, pid):
         self.config[slot] = pid
+        if slot == "frame":  # 그 프레임 사본의 색으로 보여줘요
+            _, _, p = _load(interaction.guild_id, interaction.user.id)
+            mine = next((i for i in bike.garage(p)["items"] if i["part"] == pid), None)
+            self.frame_color = bike.item_color_id(mine) if mine else "original"
         await self.redraw(interaction)
 
     async def equip(self, interaction):
         data, _, p = _load(interaction.guild_id, interaction.user.id)
-        ok, msg = bike.equip_config(p, self.config)
+        ok, msg = bike.equip_config(p, self.config, {"frame": self.frame_color})
         if ok:
             _ctx["save"](data)
         await self.redraw(interaction, ("✅ " if ok else "❌ ") + msg)
@@ -154,14 +165,21 @@ class Shop(ImageView):
         super().__init__(interaction.user.id)
         self.kind = kind
         self.pid = None
+        self.color = "original"
 
     async def compose(self, interaction, note):
         _, g, p = _load(interaction.guild_id, interaction.user.id)
         self.clear_items()
         self.add_item(PickSelect("part", f"{bike.KINDS[self.kind]} 고르기",
                                  _part_options(g, self.kind, self.pid, _owned_counts(p)), 0))
+        button_row = 1
+        if self.kind == "frame" and self.pid and bike.is_color_selectable(self.pid):
+            opts = [discord.SelectOption(label=o["name"], value=o["id"], default=o["id"] == self.color)
+                    for o in bike.color_options(self.pid)]
+            self.add_item(PickSelect("color", "프레임 색 고르기", opts, 1))
+            button_row = 2
         price = bike.price_of(g, self.pid) if self.pid else 0
-        button = discord.ui.Button(label=f"{_won(price)}에 구매" if self.pid else "구매", row=1,
+        button = discord.ui.Button(label=f"{_won(price)}에 구매" if self.pid else "구매", row=button_row,
                                    style=discord.ButtonStyle.success,
                                    disabled=not self.pid or p["cash"] < price)
         button.callback = self.buy
@@ -170,11 +188,12 @@ class Shop(ImageView):
         config = bike.equipped_parts(p)
         if self.pid:
             part = bike.PARTS[self.pid]
-            desc = f"**{part['name']}** · {_won(price)} · {part['kg']}kg\n" + desc
+            cname = f" · {bike.color_name(self.pid, self.color)}" if self.kind == "frame" and bike.is_color_selectable(self.pid) else ""
+            desc = f"**{part['name']}**{cname} · {_won(price)} · {part['kg']}kg\n" + desc
             if self.kind == "wheel":
                 config["rear"] = self.pid
                 config.setdefault("front", self.pid)
-                desc += "\n휠은 1개 값이에요. 앞·뒤에 하나씩 필요해요."
+                desc += "\n휠은 1개 값이에요. 프론트휠·리어휠에 하나씩 필요해요."
             else:
                 config["frame" if self.kind == "frame" else "bar"] = self.pid
                 config.setdefault("frame", "f_tsunami")
@@ -183,25 +202,31 @@ class Shop(ImageView):
         if note:
             desc += f"\n\n{note}"
         embed = discord.Embed(title=f"🛒 {bike.KINDS[self.kind]} 매입", description=desc, color=COLOR)
-        file = await _image(config) if self.pid else None
+        file = await _image(config, self.color if self.kind == "frame" and self.pid
+                              else bike.equipped_frame_color_id(p)) if self.pid else None
         if file:
             embed.set_image(url="attachment://bike.png")
             embed.set_footer(text="지금 자전거에 끼워 본 모습이에요")
         return embed, file
 
     async def picked(self, interaction, _key, pid):
-        self.pid = pid
+        if _key == "color":
+            self.color = pid
+        else:
+            self.pid = pid
+            self.color = "original"
         await self.redraw(interaction)
 
     async def buy(self, interaction):
         data, g, p = _load(interaction.guild_id, interaction.user.id)
-        ok, info, slot = bike.buy(g, p, self.pid)
+        ok, info, slot = bike.buy(g, p, self.pid, self.color if self.kind == "frame" else None)
         if ok:
             name = bike.PARTS[self.pid]["name"]
             db.add_event(g, interaction.user.id, "bike_buy", stock_name=name, qty=1, price=info,
                          amount=-info, cash_after=p["cash"])
             _ctx["save"](data)
-            note = f"✅ **{name}** 구매 완료! " + (f"{bike.SLOT_NAMES[slot]}에 장착했어요." if slot
+            cname = f" · {bike.color_name(self.pid, self.color)}" if self.kind == "frame" and bike.is_color_selectable(self.pid) else ""
+            note = f"✅ **{name}**{cname} 구매 완료! " + (f"{bike.SLOT_NAMES[slot]}에 장착했어요." if slot
                                               else "`/자전거`에서 장착할 수 있어요.")
         else:
             note = "❌ " + info
@@ -226,7 +251,9 @@ class SellView(OwnerView):
         opts = []
         for it in items[:25]:
             slot = next((bike.SLOT_NAMES[s] for s, u in b["eq"].items() if u == it["uid"]), None)
-            desc = f"구매가 {_won(it['paid'])} → 판매가 {_won(bike.refund_of(it))}" + (f" · {slot} 장착 중" if slot else "")
+            cid = bike.item_color_id(it)
+            cextra = f" · {bike.color_name(it['part'], cid)}" if cid and cid != "original" else ""
+            desc = f"구매가 {_won(it['paid'])} → 판매가 {_won(bike.refund_of(it))}{cextra}" + (f" · {slot} 장착 중" if slot else "")
             opts.append(discord.SelectOption(label=bike.PARTS[it["part"]]["name"], value=it["uid"],
                                              description=desc, default=it["uid"] == self.uid))
         self.add_item(PickSelect("uid", "팔 부품 고르기", opts, 0))
@@ -260,8 +287,8 @@ class SellView(OwnerView):
 
 
 # ---------- 대차 ----------
-def _side_by_side(cfg_a, cfg_b) -> bytes:
-    a, b = (Image.open(io.BytesIO(bike.render(c))) for c in (cfg_a, cfg_b))
+def _side_by_side(cfg_a, color_a, cfg_b, color_b) -> bytes:
+    a, b = (Image.open(io.BytesIO(bike.render(c, col))) for c, col in ((cfg_a, color_a), (cfg_b, color_b)))
     out = Image.new("RGBA", (a.width + b.width + 60, max(a.height, b.height)), (0, 0, 0, 0))
     out.alpha_composite(a, (0, (out.height - a.height) // 2))
     out.alpha_composite(b, (a.width + 60, (out.height - b.height) // 2))
@@ -427,8 +454,8 @@ def setup(bot, load, save, ensure_guild, ensure_player, is_dev) -> None:
         _, g, p = _load(interaction.guild_id, 멤버.id)
         config = bike.equipped_parts(p)
         embed = discord.Embed(title=f"🚲 {멤버.display_name} 님의 자전거", color=COLOR,
-                              description=_build_lines(g, config) + f"\n\n시세 합계 **{_won(bike.bike_value(g, p))}**")
-        file = await _image(config)
+                              description=_build_lines(g, config, p) + f"\n\n시세 합계 **{_won(bike.bike_value(g, p))}**")
+        file = await _image(config, bike.equipped_frame_color_id(p))
         if file:
             embed.set_image(url="attachment://bike.png")
         await interaction.followup.send(embed=embed, **({"file": file} if file else {}))
@@ -468,16 +495,16 @@ def setup(bot, load, save, ensure_guild, ensure_player, is_dev) -> None:
         for who, p in ((a, pa), (b, pb)):
             if not bike.is_complete(p):
                 await interaction.response.send_message(
-                    f"{who.display_name} 님의 자전거가 아직 완성되지 않았어요. (프레임·앞바퀴·뒷바퀴·핸들바)", ephemeral=True)
+                    f"{who.display_name} 님의 자전거가 아직 완성되지 않았어요. (프레임·프론트휠·리어휠·핸들바)", ephemeral=True)
                 return
         await interaction.response.defer(thinking=True)
         ca, cb = bike.equipped_parts(pa), bike.equipped_parts(pb)
         va, vb = bike.bike_value(g, pa), bike.bike_value(g, pb)
         view = TradeView(interaction.guild_id, a, b, bike.bike_signature(pa), bike.bike_signature(pb), va, vb)
-        png = await asyncio.to_thread(_side_by_side, ca, cb)
+        png = await asyncio.to_thread(_side_by_side, ca, bike.equipped_frame_color_id(pa), cb, bike.equipped_frame_color_id(pb))
         embed = discord.Embed(title="🔁 자전거 대차 신청", color=COLOR)
-        embed.add_field(name=f"{a.display_name} (왼쪽) · {_won(va)}", value=_build_lines(g, ca), inline=False)
-        embed.add_field(name=f"{b.display_name} (오른쪽) · {_won(vb)}", value=_build_lines(g, cb), inline=False)
+        embed.add_field(name=f"{a.display_name} (왼쪽) · {_won(va)}", value=_build_lines(g, ca, pa), inline=False)
+        embed.add_field(name=f"{b.display_name} (오른쪽) · {_won(vb)}", value=_build_lines(g, cb, pb), inline=False)
         embed.set_image(url="attachment://trade.png")
         view.message = await interaction.followup.send(
             content=f"{b.mention} 님, {a.display_name} 님이 자전거를 바꾸자고 해요. 동의하시나요?",
@@ -497,7 +524,7 @@ def setup(bot, load, save, ensure_guild, ensure_player, is_dev) -> None:
                         경사: app_commands.Range[float, -10.0, 20.0] = 0.0):
         _, _, p = _load(interaction.guild_id, interaction.user.id)
         if not bike.is_complete(p):
-            await interaction.response.send_message("프레임·앞바퀴·뒷바퀴·핸들바를 모두 장착해야 계산할 수 있어요.", ephemeral=True)
+            await interaction.response.send_message("프레임·프론트휠·리어휠·핸들바를 모두 장착해야 계산할 수 있어요.", ephemeral=True)
             return
         await interaction.response.send_message(
             embed=_speed_embed(bike.equipped_parts(p), 파워, 체중, 체인링, 코그, 케이던스, 경사))
